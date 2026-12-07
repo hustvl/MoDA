@@ -69,10 +69,10 @@ from bla_gpt import GPT, GPTConfig, Block
 from bla_gpt_depth_scaling import SwiGLUMLPDepthScaling
 
 
-_MODA_BACKENDS = ("v14", "v17")
+_MODA_BACKENDS = ("v14", "v17", "v18")
 
 
-def _load_parallel_moda(backend: str = "v14"):
+def _load_parallel_moda(backend: str = "v18"):
     """Resolve the MoDA Triton entry-point.
 
     ``backend="v14"`` returns :func:`fla.ops.moda.parallel_moda` (the original
@@ -85,6 +85,9 @@ def _load_parallel_moda(backend: str = "v14"):
     slots ``>= current_depth``). Bit-identical to v14 when ``current_depth``
     equals the buffer's L_max.
 
+    ``backend="v18"`` uses the same K1 cache lifecycle as v17 with optimized
+    attention kernels. The model's parameter and checkpoint layouts are unchanged.
+
     Raises a clear :class:`ImportError` describing the missing package install
     if the kernel cannot be located. The kernel lives in ``libs/moda_triton``;
     the debug shell scripts ``pip install`` it before launching ``train.py``.
@@ -94,14 +97,16 @@ def _load_parallel_moda(backend: str = "v14"):
             f"Unknown MoDA backend {backend!r}; must be one of {_MODA_BACKENDS}"
         )
     try:
-        if backend == "v17":
+        if backend == "v18":
+            from fla.ops.moda import parallel_moda_v18 as _impl
+        elif backend == "v17":
             from fla.ops.moda import parallel_moda_v17 as _impl
         else:
             from fla.ops.moda import parallel_moda as _impl
     except Exception as exc:
         raise ImportError(
             "MixtureOfDepthsAttention requires "
-            f"`fla.ops.moda.parallel_moda{'_v17' if backend == 'v17' else ''}` "
+            f"`fla.ops.moda.parallel_moda{'_' + backend if backend != 'v14' else ''}` "
             "from `libs/moda_triton`. Run "
             "`pip install -e /opt/tiger/MoDA/libs/moda_triton` "
             "(or `pip install .` from that directory) before launching "
@@ -263,7 +268,7 @@ class MixtureOfDepthsAttention(Attention):
         if self.attention_regularization is None:
             self.attention_regularization = 1.0 / math.sqrt(self.head_dim)
 
-        self.moda_backend = getattr(config, "moda_backend", "v17")
+        self.moda_backend = getattr(config, "moda_backend", "v18")
         if self.moda_backend not in _MODA_BACKENDS:
             raise ValueError(
                 f"Unknown moda_backend={self.moda_backend!r}; "
@@ -302,7 +307,7 @@ class MixtureOfDepthsAttention(Attention):
         slots for the kernel to consume (== ``slot`` since this block writes
         *after* its kernel call); ``max_depth`` is the buffer's depth axis.
         """
-        if self.moda_backend == "v17":
+        if self.moda_backend in ("v17", "v18"):
             return self._forward_v17(
                 x, k_list, v_list, current_depth=current_depth,
                 slot=slot, max_depth=max_depth,
@@ -475,7 +480,7 @@ class MixtureOfDepthsAttention(Attention):
                 "depth_bs": 64,
                 "depth_warps": 4,
             }
-            if current_depth is not None and self.moda_backend == "v17"
+            if current_depth is not None and self.moda_backend in ("v17", "v18")
             else {}
         )
         y = self._parallel_moda(
@@ -644,7 +649,7 @@ class SwiGLUMLPDepthScalingMoDA(SwiGLUMLPDepthScaling):
             self.kv_proj = nn.Linear(
                 config.n_embd, self.n_kv_head * self.head_dim * 2, bias=bias
             )
-        self.moda_backend = getattr(config, "moda_backend", "v14")
+        self.moda_backend = getattr(config, "moda_backend", "v18")
         if self.moda_backend not in _MODA_BACKENDS:
             raise ValueError(
                 f"Unknown moda_backend={self.moda_backend!r}; "
@@ -686,7 +691,7 @@ class SwiGLUMLPDepthScalingMoDA(SwiGLUMLPDepthScaling):
         normalisation. ``None`` when either ``cache_post_norm_k=False``
         (legacy) or the model has no k_norm at all.
         """
-        if self.moda_backend == "v17":
+        if self.moda_backend in ("v17", "v18"):
             return self._forward_v17(x, k_list, v_list, slot, max_depth, k_norm)
         return self._forward_v14(x, k_list, v_list, k_norm)
 
@@ -784,7 +789,7 @@ class BlockPostNormMoDA(Block):
         is_last_layer = depth == config.n_layer - 1
         self.mlp = SwiGLUMLPDepthScalingMoDA(config, is_last_layer=is_last_layer)
 
-        self.moda_backend = getattr(config, "moda_backend", "v14")
+        self.moda_backend = getattr(config, "moda_backend", "v18")
         # v17 / K1 needs the layer index + total depth to compute slot
         # indices into the pre-allocated (B, T, max_depth, h_kv, d) buffer.
         # Each block contributes 2 cache entries (attn + mlp), so the total
@@ -796,7 +801,7 @@ class BlockPostNormMoDA(Block):
         self.head_dim = config.n_embd // config.n_head
 
     def forward(self, x, token_ids=None, **_kwargs):
-        if self.moda_backend == "v17":
+        if self.moda_backend in ("v17", "v18"):
             return self._forward_v17(x)
         return self._forward_v14(x)
 
@@ -928,7 +933,8 @@ class DepthScalingMoDA512T64LPostNorm1p3BConfig(GPTConfig):
     # noise; v17 is significantly faster + lower-memory at deep
     # configurations like this 64-layer recipe (cache rebuild drops from
     # O(L^2) to O(L)).
-    moda_backend: str = "v17"
+    # v18 preserves the v17 cache lifecycle and adds faster attention kernels.
+    moda_backend: str = "v18"
 
     # When ``True``, the depth KV cache stores ``k_norm(k)`` instead of the
     # raw ``k`` projection (v is unaffected -- there is no v_norm). The
@@ -1024,8 +1030,8 @@ class MoDADepthScalingGPT(GPT):
                         p, mean=0.0, std=0.02 / math.sqrt(2 * config.n_layer)
                     )
 
-        moda_backend = getattr(config, "moda_backend", "v17")
-        kernel_name = "parallel_moda_v17" if moda_backend == "v17" else "parallel_moda"
+        moda_backend = getattr(config, "moda_backend", "v18")
+        kernel_name = "parallel_moda_" + moda_backend if moda_backend != "v14" else "parallel_moda"
         print(
             f"MoDADepthScalingGPT: BlockPostNormMoDA + {kernel_name} "
             f"(moda_backend={moda_backend}), "

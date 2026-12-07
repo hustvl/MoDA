@@ -9,9 +9,9 @@ from timm.models.registry import register_model
 from timm.models.layers import DropPath, trunc_normal_
 
 
-from fla.ops.moda import parallel_moda, parallel_moda_v17
+from fla.ops.moda import parallel_moda, parallel_moda_v17, parallel_moda_v18
 
-_MODA_BACKENDS = ("v14", "v17")
+_MODA_BACKENDS = ("v14", "v17", "v18")
 
 __all__ = [
     'deit_tiny_patch16_224', 'deit_tiny_gqa_patch16_224', 'deit_tiny_moda_patch16_224',
@@ -282,6 +282,13 @@ class _WriteDepthSlotKV(torch.autograd.Function):
         return grad_buf_k, grad_buf_v, slot_grad_k, slot_grad_v, None, None
 
 
+@torch.compiler.disable
+def _write_depth_slot_eager(buf_k, buf_v, k, v, slot, max_depth):
+    # AOTAutograd must not functionalize these shared-storage slot writes:
+    # doing so increments versions saved by earlier attention calls.
+    return _WriteDepthSlotKV.apply(buf_k, buf_v, k, v, slot, max_depth)
+
+
 class MoDAAttention(nn.Module):
     """MoDA attention: replaces standard attention with parallel_moda kernel (is_causal=False)
     and supports attending to depth KV history from previous layers.
@@ -301,10 +308,12 @@ class MoDAAttention(nn.Module):
       and the per-layer ``current_depth`` index. Gradient flow back to
       earlier layers is preserved by routing buffer writes through
       ``_WriteDepthSlotKV``.
+    * ``"v18"`` (default) -- optimized attention with the same v17 cache
+      lifecycle and parameter layout.
     """
 
     def __init__(self, dim, num_heads=8, num_kv_heads=1, qkv_bias=False, attn_drop=0., proj_drop=0.,
-                 moda_backend="v14"):
+                 moda_backend="v18"):
         super().__init__()
         if dim % num_heads != 0:
             raise ValueError(f"dim ({dim}) must be divisible by num_heads ({num_heads})")
@@ -371,7 +380,7 @@ class MoDAAttention(nn.Module):
         # If we mistakenly passed ``is_causal=True`` here, the kernel would
         # zero out the upper triangle of spatial attention and patch j
         # could no longer see patch j+1..N-1, which is wrong for ViT.
-        if self.moda_backend == "v17":
+        if self.moda_backend in ("v17", "v18"):
             # ``depth_bs`` / ``depth_warps`` override the autotuner's default
             # config for ``parallel_attn_bwd_kernel_dkv_depth`` (the depth
             # pass of the backward). The library's per-GPU default for A100
@@ -387,7 +396,8 @@ class MoDAAttention(nn.Module):
                 if q.dtype == torch.float32
                 else {}
             )
-            o = parallel_moda_v17(
+            kernel = parallel_moda_v18 if self.moda_backend == "v18" else parallel_moda_v17
+            o = kernel(
                 q=q, k=k, v=v, g=None,
                 scale=self.scale, cu_seqlens=None,
                 cached_k=depth_k, cached_v=depth_v,
@@ -493,7 +503,7 @@ class MoDABlock(nn.Module):
 
     def __init__(self, dim, num_heads, num_kv_heads, mlp_ratio=4., qkv_bias=False, drop=0., attn_drop=0.,
                  drop_path=0., act_layer=nn.GELU, norm_layer=nn.LayerNorm,
-                 moda_backend="v14", mlp_depth_kv_projection=True, is_last_layer=False):
+                 moda_backend="v18", mlp_depth_kv_projection=True, is_last_layer=False):
         super().__init__()
         self.norm1 = norm_layer(dim)
         self.attn = MoDAAttention(
@@ -544,7 +554,7 @@ class MoDAVisionTransformer(nn.Module):
     * ``"v14"`` -- per-block ``torch.stack`` rebuild from a per-layer
       ``kv_list``. ``O(L^2 * BNHK)`` cache construction bandwidth across
       the forward pass; full autograd semantics straight out of PyTorch.
-    * ``"v17"`` (recommended) -- the K1 plan: a single
+    * ``"v17"`` -- the K1 plan: a single
       ``[B, N*max_depth, H, D]`` buffer is pre-allocated once per forward
       pass; each block writes its new ``[B, N, H, D]`` slice into a slot
       via ``_WriteDepthSlotKV`` (``O(BNHK)`` per block,
@@ -554,6 +564,8 @@ class MoDAVisionTransformer(nn.Module):
       the slot to the writing layer's ``self.kv`` / MLP ``kv_proj``
       parameters), so v14 and v17 are bit-identical in both forward and
       backward.
+    * ``"v18"`` (default) -- uses the same K1 plan with faster attention
+      kernels, preserving the existing model and checkpoint layout.
 
     The ``mlp_depth_kv_projection`` argument (default ``True``) controls
     the per-layer cache layout:
@@ -578,7 +590,7 @@ class MoDAVisionTransformer(nn.Module):
     def __init__(self, img_size=224, patch_size=16, in_chans=3, num_classes=1000, embed_dim=768, depth=12,
                  num_heads=12, num_kv_heads=1, mlp_ratio=4., qkv_bias=True, drop_rate=0., attn_drop_rate=0.,
                  drop_path_rate=0., embed_layer=PatchEmbed, norm_layer=None, act_layer=None,
-                 moda_backend="v14", mlp_depth_kv_projection=True, **kwargs):
+                 moda_backend="v18", mlp_depth_kv_projection=True, **kwargs):
         super().__init__()
         if moda_backend not in _MODA_BACKENDS:
             raise ValueError(
@@ -784,14 +796,14 @@ class MoDAVisionTransformer(nn.Module):
             # entirely so we don't pay the tiny BNHK bandwidth + extra
             # autograd nodes.
             if i + 1 < n_layer:
-                bk_state, bv_state = _WriteDepthSlotKV.apply(
+                bk_state, bv_state = _write_depth_slot_eager(
                     bk_state, bv_state, k_attn, v_attn, attn_slot, max_depth,
                 )
                 if self.mlp_depth_kv_projection:
                     # k_mlp / v_mlp are guaranteed non-None for non-final
                     # blocks; MoDAMlp strips kv_proj on the last layer.
                     mlp_slot = attn_slot + 1
-                    bk_state, bv_state = _WriteDepthSlotKV.apply(
+                    bk_state, bv_state = _write_depth_slot_eager(
                         bk_state, bv_state, k_mlp, v_mlp, mlp_slot, max_depth,
                     )
         return x
@@ -802,7 +814,7 @@ class MoDAVisionTransformer(nn.Module):
         x = torch.cat((cls_token, x), dim=1)
         x = self.pos_drop(x + self.pos_embed)
 
-        if self.moda_backend == "v17":
+        if self.moda_backend in ("v17", "v18"):
             x = self._forward_blocks_v17(x)
         else:
             x = self._forward_blocks_v14(x)
@@ -843,7 +855,7 @@ def deit_tiny_gqa_patch16_224(pretrained=False, **kwargs):
 
 
 @register_model
-def deit_tiny_moda_patch16_224(pretrained=False, moda_backend="v17",
+def deit_tiny_moda_patch16_224(pretrained=False, moda_backend="v18",
                                mlp_depth_kv_projection=True, **kwargs):
     """DeiT-Tiny with MoDA depth-attention.
 
@@ -851,10 +863,12 @@ def deit_tiny_moda_patch16_224(pretrained=False, moda_backend="v17",
       * ``"v14"`` -- ``parallel_moda`` + per-block stack-from-list cache.
         Drop-in autograd semantics, ``O(slots^2)`` cache-build cost. Kept
         available for parity testing / debugging.
-      * ``"v17"`` (default) -- ``parallel_moda_v17`` (K1) + pre-allocated
+      * ``"v17"`` -- ``parallel_moda_v17`` (K1) + pre-allocated
         buffer + per-block ``current_depth``. Bit-identical forward +
         backward to v14 but ``O(slots)`` cache-build cost and ~12-17%
-        lower peak memory; this is the production-recommended path.
+        lower peak memory.
+      * ``"v18"`` (default) -- optimized kernels with the same K1 cache
+        lifecycle and checkpoint layout.
 
     ``mlp_depth_kv_projection`` (default ``True``) controls whether the
     MLP also writes a slot to the depth cache (BlaGPT-style "dual slot
@@ -914,7 +928,7 @@ def deit_tiny_gqa_64l_patch16_224(pretrained=False, **kwargs):
 
 
 @register_model
-def deit_tiny_moda_64l_patch16_224(pretrained=False, moda_backend="v17",
+def deit_tiny_moda_64l_patch16_224(pretrained=False, moda_backend="v18",
                                    mlp_depth_kv_projection=True, **kwargs):
     """DeiT-Tiny MoDA (4 query / 1 KV head) scaled to 64 transformer blocks.
 

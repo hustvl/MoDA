@@ -1,3 +1,21 @@
+# Python caches and local package-install metadata
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.DS_Store
+
+# Local IDE skills and downloaded comparison dependencies
+/.cursor/
+/libs/flash_attn/
+/reference/MSA/
+
+# Local training outputs and checkpoint backups; bare logs paths may be symlinks
+/language_tasks/BlaGPT/**/logs
+/language_tasks/BlaGPT/**/logs_*/
+/language_tasks/BlaGPT/**/logs.bak.*/
+/logs_above_mean_sweep/
+
 # Local experiment notes / audit reports. These are scratch artifacts
 # we generate while iterating on training efficiency, kernel parity, and
 # similar audits -- they are not part of the project's official docs and
